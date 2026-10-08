@@ -61,6 +61,29 @@ Dos consecuencias de este esquema importan para el reto:
   responsabilidades distintas —Apache, que recibe HTTP y asocia URLs con archivos, y el runtime
   de PHP, que genera respuestas dinámicas—; la sección 5 las separa con detalle.
 
+<details>
+<summary>📦 Qué puede haber dentro de la caja «Servidor web»</summary>
+
+La combinación concreta de software que ocupa esa capa se llama **pila tecnológica** o *stack*.
+Siempre cumple dos roles: un **servidor HTTP**, que recibe peticiones y sirve archivos, y un
+**runtime de aplicación**, que ejecuta código. Este laboratorio usa la pila clásica LAMP
+(Linux, Apache, MySQL, PHP) sin la base de datos. Otras combinaciones frecuentes:
+
+| Servidor HTTP | Runtime de aplicación | Pila típica | Extensión que se ejecuta |
+|---|---|---|---|
+| Apache | PHP como módulo (`mod_php`) o vía FastCGI (`php-fpm`) | LAMP, LEMP (con Nginx) | `.php` |
+| Apache Tomcat | Servlets y JSP (Java) | Java EE | `.jsp` |
+| IIS | ASP.NET | Microsoft | `.aspx` |
+| Nginx como proxy inverso | Node.js, Django o Flask (Python), Rails (Ruby), Go | MEAN, Python, Ruby, Go | Ninguna: rutas, no archivos |
+
+La última columna es la que importa para el reto. La pila decide **qué extensión convierte un
+archivo subido en código que se ejecuta**: `.php` en LAMP, `.jsp` en Tomcat, y ninguna en pilas
+donde el servidor HTTP no asocia archivos con un runtime. Por eso, identificar la pila —cabeceras
+`Server:` y `X-Powered-By:`, extensiones visibles en las URL, páginas de error— es el primer paso
+de cualquier análisis.
+
+</details>
+
 El diagrama es genérico. En esta lección aparece en tres contextos concretos:
 
 | Capa | Diagrama | Laboratorio local | Instancia CTF |
@@ -118,17 +141,20 @@ RUN apt-get update \
  && apt-get install -y apache2 \
  && rm -rf /var/lib/apt/lists/*
 
+RUN mkdir -p /var/run/apache2
+
 EXPOSE 80
 
-CMD ["apache2ctl", "-D", "FOREGROUND"]
+CMD ["sh", "-c", ". /etc/apache2/envvars && exec apache2 -D FOREGROUND"]
 ```
 
 | Línea | Efecto |
 |---|---|
 | `FROM ubuntu:22.04` | Punto de partida: un Ubuntu 22.04 mínimo. |
 | `RUN apt-get install -y apache2` | Instala Apache desde los repositorios de Ubuntu, como en cualquier servidor. `apt-get` es la variante de `apt` pensada para scripts. |
+| `RUN mkdir -p /var/run/apache2` | Carpeta donde Apache escribe su PID. En un servidor la crean `systemd` o el script `apache2ctl`; aquí se lanza `apache2` directamente, así que hay que crearla. |
 | `EXPOSE 80` | Documenta que Apache escucha en el puerto 80. La publicación real la decide `-p` al ejecutar. |
-| `CMD ["apache2ctl", "-D", "FOREGROUND"]` | Arranca Apache en primer plano. `apache2ctl` es un script de Ubuntu que lee `envvars`, crea `/var/run/apache2` para el PID y lanza `/usr/sbin/apache2`. Sin `-D FOREGROUND`, Apache se iría a segundo plano y el contenedor terminaría de inmediato. |
+| `CMD ["sh", "-c", ". /etc/apache2/envvars && exec apache2 -D FOREGROUND"]` | Carga las variables de `envvars` y arranca Apache en primer plano (`-D FOREGROUND`; sin ello el contenedor terminaría al instante). `exec` **reemplaza** el shell por `apache2`, que queda como proceso 1 del contenedor y recibe las señales: así `Ctrl+C` lo detiene. Con `apache2ctl` el proceso 1 sería un shell que ignora `SIGINT` y `SIGTERM`: `Ctrl+C` no haría nada y `docker stop` tardaría 10 s hasta matarlo. Es el mismo truco que usa la imagen oficial `php:apache`. |
 
 La imagen se construye una sola vez desde la raíz del repositorio. Es el único paso que necesita
 acceso a internet, porque descarga Ubuntu y el paquete `apache2`:
