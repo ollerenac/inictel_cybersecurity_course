@@ -11,7 +11,7 @@ tags: [intermedio, web-hacking, file-upload, apache, php, analisis-de-codigo]
 |-------|-------|
 | **Categoría** | Web Hacking |
 | **Dificultad** | 🟡 Intermedio |
-| **Herramientas** | Navegador, `curl`, Docker, Apache HTTP Server |
+| **Herramientas** | Navegador, `curl`, Docker, Ubuntu 22.04, Apache HTTP Server |
 | **Concepto clave** | Una carga de archivos atraviesa la aplicación y el servidor web |
 | **TTP** | Exploit Public-Facing Application (T1190) |
 
@@ -20,8 +20,8 @@ tags: [intermedio, web-hacking, file-upload, apache, php, analisis-de-codigo]
 > Bypass the file extension denylist on the server to upload a file and obtain the flag.
 
 Antes de tocar la instancia CTF, la lección construye el modelo mental necesario para interpretar
-lo que ocurre allí. El punto de partida es la pregunta más básica: **¿qué sucede cuando un
-navegador pide una página a Apache?**
+lo que ocurre allí. El punto de partida es ubicar al servidor web dentro de una arquitectura
+típica; después, la pregunta más básica: **¿qué sucede cuando un navegador pide una página a Apache?**
 
 :::caution[Nota]
 Todo lo que sigue se realiza en `localhost`, dentro de un contenedor propio. El CTF se visitará
@@ -29,6 +29,56 @@ más adelante, únicamente en su instancia sandbox asignada.
 :::
 
 ---
+
+## Dónde se ubica el servidor web
+
+Antes de analizar una petición conviene ubicar a quien la recibe. Un despliegue web típico separa
+tres responsabilidades, cada una en una capa distinta:
+
+```mermaid
+flowchart LR
+    C["Cliente<br/>navegador · curl<br/>(PC, laptop, móvil)"] --> N["Red<br/>Internet o red interna"]
+    N --> W["Servidor web<br/>Apache + runtime PHP<br/>archivos del sitio y cargas de usuarios"]
+    W --> D["Base de datos<br/>(no interviene en esta lección)"]
+    style W fill:#1a5b2a,color:#fff
+    style D fill:#2a2a2a,color:#aaa
+```
+
+| Capa | Responsabilidad | Qué ve de la petición |
+|---|---|---|
+| **Cliente** | Construye y envía la petición HTTP; muestra la respuesta. | La URL que pidió y la respuesta que recibió. |
+| **Red** | Transporta los paquetes entre cliente y servidor. | Conexiones y paquetes, sin saber qué archivo se leyó. |
+| **Servidor web** | Recibe la petición, decide qué recurso corresponde y genera la respuesta. Normalmente sobre Linux. | Todo: URL, cabeceras, cuerpo, archivos en disco, configuración. |
+| **Base de datos** | Guarda datos de la aplicación; solo la consulta el servidor web. | Nunca recibe peticiones HTTP del cliente. |
+
+Dos consecuencias de este esquema importan para el reto:
+
+- **El servidor web es la única capa expuesta al cliente.** La base de datos solo se alcanza a
+  través de la aplicación. Por eso el TTP de esta lección es *Exploit Public-Facing Application*:
+  lo que el atacante toca directamente es esta capa.
+- **Los archivos viven en el servidor web.** El código PHP del sitio está en su disco, y todo lo
+  que un usuario suba termina en ese mismo disco. Dentro de esa capa conviven dos piezas con
+  responsabilidades distintas —Apache, que recibe HTTP y asocia URLs con archivos, y el runtime
+  de PHP, que genera respuestas dinámicas—; la sección 5 las separa con detalle.
+
+El diagrama es genérico. En esta lección aparece en tres contextos concretos:
+
+| Capa | Diagrama | Laboratorio local | Instancia CTF |
+|---|---|---|---|
+| Cliente | Navegador, `curl` | Tu máquina | Tu máquina, desde el sandbox asignado |
+| Red | Internet | `localhost` (`127.0.0.1:8080`, vía Docker) | Red interna del sandbox (ver sección 11) |
+| Servidor web | Apache + runtime | Ubuntu 22.04 con `apache2` en un contenedor (PHP desde la sección 5) | La instancia del reto |
+| Base de datos | SQL | No se usa | Fuera del alcance de esta lección |
+
+:::note[Relación con el CTF]
+
+El reto consiste en subir un archivo. Según este esquema, ese archivo termina en el disco de la
+capa del servidor web: la misma capa donde Apache decide qué se sirve y qué se ejecuta. Toda la
+lección gira en torno a esa capa.
+
+:::
+
+Con la posición de Apache clara, la pregunta siguiente es qué ocurre cuando una petición llega.
 
 ## Anatomía de una petición HTTP en Apache
 
@@ -42,67 +92,139 @@ la petición llegó. Ambas perspectivas se observarán por separado.
 
 ## Levantar un Apache que pueda inspeccionarse
 
-Se utiliza Docker para no instalar ni modificar el Apache del sistema operativo. Docker ejecuta
-el Apache oficial dentro de un contenedor, pero el contenido, la configuración y los logs viven
-en carpetas normales del repositorio. Por eso pueden abrirse y modificarse con cualquier editor.
+Se utiliza Docker para no instalar ni modificar nada en el sistema operativo propio. El contenedor
+parte de un Ubuntu 22.04 limpio e instala el paquete `apache2` de la distribución: el mismo Apache,
+con la misma estructura de archivos, que se encontraría en un servidor Ubuntu real.
 
-El laboratorio se inicia desde la raíz del repositorio con:
+:::info[En un servidor Ubuntu real]
 
 ```bash
-docker run --rm --name apache-intro -p 127.0.0.1:8080:8080 \
-  -v "$PWD/labs/apache-intro/conf/httpd.conf:/usr/local/apache2/conf/httpd.conf:ro" \
-  -v "$PWD/labs/apache-intro/public:/usr/local/apache2/htdocs:ro" \
-  -v "$PWD/labs/apache-intro/logs:/usr/local/apache2/logs" \
-  httpd:2.4
+sudo apt update && sudo apt install -y apache2   # instala el paquete
+systemctl status apache2                         # el servicio ya quedó activo
+ls -la /etc/apache2/                             # la estructura que se estudia abajo
 ```
 
-La primera vez Docker descargará la imagen `httpd:2.4`. Después, el comando hace cuatro cosas:
+El laboratorio hace exactamente lo mismo dentro de un contenedor. La única diferencia es que no
+hay `systemd`: Apache se lanza en primer plano y el contenedor vive mientras Apache viva.
+
+:::
+
+La receta del contenedor es el archivo `labs/apache-intro/Dockerfile`:
+
+```dockerfile
+FROM ubuntu:22.04
+
+RUN apt-get update \
+ && apt-get install -y apache2 \
+ && rm -rf /var/lib/apt/lists/*
+
+EXPOSE 80
+
+CMD ["apache2ctl", "-D", "FOREGROUND"]
+```
+
+| Línea | Efecto |
+|---|---|
+| `FROM ubuntu:22.04` | Punto de partida: un Ubuntu 22.04 mínimo. |
+| `RUN apt-get install -y apache2` | Instala Apache desde los repositorios de Ubuntu, como en cualquier servidor. `apt-get` es la variante de `apt` pensada para scripts. |
+| `EXPOSE 80` | Documenta que Apache escucha en el puerto 80. La publicación real la decide `-p` al ejecutar. |
+| `CMD ["apache2ctl", "-D", "FOREGROUND"]` | Arranca Apache en primer plano. `apache2ctl` es un script de Ubuntu que lee `envvars`, crea `/var/run/apache2` para el PID y lanza `/usr/sbin/apache2`. Sin `-D FOREGROUND`, Apache se iría a segundo plano y el contenedor terminaría de inmediato. |
+
+La imagen se construye una sola vez desde la raíz del repositorio. Es el único paso que necesita
+acceso a internet, porque descarga Ubuntu y el paquete `apache2`:
+
+```bash
+docker build -t apache-intro labs/apache-intro
+```
+
+Después, el laboratorio se inicia con:
+
+```bash
+docker run --rm --name apache-intro -p 127.0.0.1:8080:80 \
+  -v "$PWD/labs/apache-intro/conf/000-default.conf:/etc/apache2/sites-available/000-default.conf:ro" \
+  -v "$PWD/labs/apache-intro/public:/var/www/html:ro" \
+  -v "$PWD/labs/apache-intro/logs:/var/log/apache2" \
+  apache-intro
+```
+
+El comando hace cuatro cosas:
 
 | Fragmento | Efecto |
 |---|---|
 | `--name apache-intro` | Da un nombre fácil de usar al contenedor. |
 | `--rm` | Lo elimina al detenerlo; los archivos del laboratorio no se eliminan. |
-| `-p 127.0.0.1:8080:8080` | Conecta el puerto 8080 de la máquina local con el 8080 de Apache, solo en la propia máquina. |
+| `-p 127.0.0.1:8080:80` | Conecta el puerto 8080 de la máquina local con el 80 del contenedor, donde escucha Apache, solo en la propia máquina. |
 | `-v …` | Monta una carpeta o archivo local dentro del contenedor. |
 
-Los tres montajes son la parte importante: Apache ve la configuración, el contenido público y los
-logs del laboratorio, aunque dentro del contenedor sus rutas tengan otro nombre.
+Los tres montajes son la parte importante: el sitio activo, el contenido público y los logs viven
+en carpetas normales del repositorio, aunque dentro del contenedor tengan las rutas que Ubuntu
+asigna a Apache. Sin el segundo montaje, Apache serviría la página de bienvenida de Ubuntu.
 
 ```text
 Carpeta del repositorio                    Ruta vista por Apache
 ────────────────────────────────────      ─────────────────────────────────
-labs/apache-intro/conf/httpd.conf      →  /usr/local/apache2/conf/httpd.conf
-labs/apache-intro/public/              →  /usr/local/apache2/htdocs/
-labs/apache-intro/logs/                →  /usr/local/apache2/logs/
+labs/apache-intro/conf/000-default.conf →  /etc/apache2/sites-available/000-default.conf
+labs/apache-intro/public/              →  /var/www/html/
+labs/apache-intro/logs/                →  /var/log/apache2/
 ```
 
 ## ¿Qué compone este servidor?
 
-Una vez iniciado Apache, puede consultarse la estructura real:
+Con el contenedor iniciado, la estructura que Ubuntu instaló puede consultarse desde otra
+terminal. `docker exec` ejecuta un comando dentro del contenedor, igual que se haría tras entrar
+por SSH a un servidor:
 
 ```bash
-find labs/apache-intro/ -maxdepth 2 -type f | sort
+docker exec apache-intro ls -la /etc/apache2/
 ```
 
 ```text
-labs/apache-intro/conf/httpd.conf
-labs/apache-intro/logs/access.log
-labs/apache-intro/logs/error.log
-labs/apache-intro/logs/httpd.pid
-labs/apache-intro/public/index.html
-labs/apache-intro/README.md
+total 80
+drwxr-xr-x 8 root root  4096 Oct  8 05:44 .
+drwxr-xr-x 1 root root  4096 Oct  8 05:45 ..
+-rw-r--r-- 1 root root  7224 Oct  5 17:25 apache2.conf
+drwxr-xr-x 2 root root  4096 Oct  8 05:44 conf-available
+drwxr-xr-x 2 root root  4096 Oct  8 05:44 conf-enabled
+-rw-r--r-- 1 root root  1782 Mar 18  2024 envvars
+-rw-r--r-- 1 root root 31063 Mar 18  2024 magic
+drwxr-xr-x 2 root root  4096 Oct  8 05:44 mods-available
+drwxr-xr-x 2 root root  4096 Oct  8 05:44 mods-enabled
+-rw-r--r-- 1 root root   320 Mar 18  2024 ports.conf
+drwxr-xr-x 2 root root  4096 Oct  8 05:44 sites-available
+drwxr-xr-x 2 root root  4096 Oct  8 05:44 sites-enabled
 ```
 
-No todos estos archivos tienen el mismo propósito:
+No hay ningún `httpd.conf`. El empaquetado de Debian y Ubuntu reparte la configuración en varios
+archivos y carpetas, y el punto de entrada se llama `apache2.conf`. Apache mismo lo confirma:
+
+```bash
+docker exec apache-intro apache2ctl -V | grep -E 'HTTPD_ROOT|SERVER_CONFIG_FILE'
+```
+
+```text
+ -D HTTPD_ROOT="/etc/apache2"
+ -D SERVER_CONFIG_FILE="apache2.conf"
+```
+
+No todas estas piezas tienen el mismo propósito:
 
 | Pieza | Responsabilidad |
 |---|---|
-| `conf/httpd.conf` | Indica a Apache dónde escuchar, qué contenido publicar y dónde registrar eventos. |
-| `public/` | Es el **DocumentRoot**: la raíz del contenido que Apache puede exponer por HTTP. |
-| `public/index.html` | Es el archivo estático que Apache servirá. |
-| `logs/access.log` | Guarda una línea por cada petición que Apache atendió. |
-| `logs/error.log` | Guarda errores y mensajes de inicio del servidor. |
-| `logs/httpd.pid` | Guarda el identificador del proceso principal de Apache mientras está activo. |
+| `apache2.conf` | Archivo principal. Define usuario, logs y permisos por directorio, e **incluye** el resto de archivos con `Include` e `IncludeOptional`. |
+| `ports.conf` | Contiene `Listen 80`: dónde escucha Apache. |
+| `envvars` | Variables que Apache lee al arrancar: usuario `www-data`, `APACHE_LOG_DIR=/var/log/apache2`, ruta del PID. |
+| `mods-available/` → `mods-enabled/` | Módulos instalados → módulos activos. Los activos son enlaces simbólicos (`a2enmod` los crea). Aquí viven `dir.conf` y `mime.conf`. |
+| `sites-available/` → `sites-enabled/` | Sitios definidos → sitios activos (`a2ensite`). `000-default.conf` es el sitio por defecto y contiene `DocumentRoot` y `CustomLog`. |
+| `conf-available/` → `conf-enabled/` | Fragmentos opcionales de configuración (`a2enconf`). La sección 5 monta aquí la regla que activa PHP. |
+| `magic` | Firmas de archivos para `mod_mime_magic`. El módulo no está activo: no participa. |
+| `/var/www/html/` | Es el **DocumentRoot**: la raíz del contenido que Apache puede exponer por HTTP. Montado desde `public/`. |
+| `/var/log/apache2/access.log` | Guarda una línea por cada petición que Apache atendió. Montado en `logs/`. |
+| `/var/log/apache2/error.log` | Guarda errores y mensajes de inicio. Al arrancar registra `AH00558: apache2: Could not reliably determine the server's fully qualified domain name` —una advertencia por no definir `ServerName`, no un error— y `AH00094: Command line: '/usr/sbin/apache2 -D FOREGROUND'`, el comando del Dockerfile. |
+| `/var/run/apache2/apache2.pid` | Guarda el identificador del proceso principal de Apache mientras está activo. |
+
+El patrón `*-available` → `*-enabled` se repite tres veces y siempre significa lo mismo: lo
+disponible se define en una carpeta; lo activo es un enlace simbólico en la otra. Apache solo lee
+`*-enabled`.
 
 `README.md` no participa en Apache: documenta el laboratorio.
 
@@ -141,7 +263,8 @@ Cliente:55844  ←  Apache:8080  HTTP/1.1 200 OK (text/html)
 FIN / ACK                   cliente y servidor cierran la conexión ordenadamente
 ```
 
-`55844` es un puerto efímero elegido por el cliente. `8080` es el puerto donde Apache escucha.
+`55844` es un puerto efímero elegido por el cliente. `8080` es el puerto que Docker publica en la
+máquina local; dentro del contenedor, Docker lo traduce al `80`, donde Apache escucha de verdad.
 Wireshark demuestra que hubo una conexión TCP y que por ella circuló HTTP; no puede mostrar qué
 archivo leyó Apache ni qué directivas aplicó. Esa explicación viene de la configuración.
 
@@ -157,7 +280,7 @@ La respuesta de este laboratorio contiene, entre otras líneas:
 
 ```http
 HTTP/1.1 200 OK
-Server: Apache/2.4.68 (Unix)
+Server: Apache/2.4.52 (Ubuntu)
 Content-Length: 343
 Content-Type: text/html
 
@@ -177,19 +300,31 @@ un archivo llamado `index.html` y no un listado del directorio.
 
 ## 2. Lo que Apache decide internamente
 
-La configuración puede mostrarse con números de línea:
+Tres directivas explican exactamente la respuesta anterior. En el empaquetado de Ubuntu no están
+en un solo archivo, así que conviene buscarlas en todo lo que Apache lee: `ports.conf` y las
+carpetas `*-enabled`:
 
 ```bash
-nl -ba labs/apache-intro/conf/httpd.conf
+docker exec apache-intro grep -Rn '^Listen\|DocumentRoot\|DirectoryIndex' \
+  /etc/apache2/ports.conf /etc/apache2/sites-enabled/ /etc/apache2/mods-enabled/
 ```
 
-Estas líneas explican exactamente la respuesta anterior:
+```text
+/etc/apache2/ports.conf:5:Listen 80
+/etc/apache2/sites-enabled/000-default.conf:3:    DocumentRoot /var/www/html
+/etc/apache2/mods-enabled/dir.conf:2:	DirectoryIndex index.html index.cgi index.pl index.php index.xhtml index.htm
+```
+
+Una decisión, tres archivos:
 
 ```apache
-Listen 8080
-DocumentRoot "/usr/local/apache2/htdocs"
-DirectoryIndex index.html
+Listen 80                                 # ports.conf
+DocumentRoot /var/www/html                # sites-enabled/000-default.conf
+DirectoryIndex index.html index.cgi …     # mods-enabled/dir.conf
 ```
+
+`grep -R` (mayúscula) sigue los enlaces simbólicos de `*-enabled`; con `-r` los ignoraría y solo
+aparecería `ports.conf`.
 
 ### `DocumentRoot`
 
@@ -198,27 +333,31 @@ DirectoryIndex index.html
   públicos.
 - **Alcance:** no equivale a la raíz completa del disco; delimita qué archivos puede buscar Apache
   mediante esta configuración.
-- **En este laboratorio:** su valor es `/usr/local/apache2/htdocs` dentro del contenedor Docker.
+- **En este laboratorio:** su valor es `/var/www/html` dentro del contenedor, definido en el sitio
+  `sites-enabled/000-default.conf`. Es el valor por defecto de Ubuntu.
 
 Las equivalencias de esta configuración son:
 
 ```text
 URL solicitada                   Archivo que Apache busca
 ──────────────────────────────   ─────────────────────────────────────────
-http://localhost:8080/           /usr/local/apache2/htdocs/
-http://localhost:8080/a.html     /usr/local/apache2/htdocs/a.html
-http://localhost:8080/img/x.png  /usr/local/apache2/htdocs/img/x.png
+http://localhost:8080/           /var/www/html/
+http://localhost:8080/a.html     /var/www/html/a.html
+http://localhost:8080/img/x.png  /var/www/html/img/x.png
 ```
 
-### `DirectoryIndex index.html`
+### `DirectoryIndex`
 
 - **Definición:** esta directiva define qué archivo debe buscar Apache cuando la URL apunta a una
   carpeta y no a un archivo concreto.
+- **En Ubuntu** la define el módulo `dir` en `mods-enabled/dir.conf`, y no es un nombre sino una
+  lista ordenada: `index.html index.cgi index.pl index.php index.xhtml index.htm`. Apache usa el
+  primero que exista. Conviene recordar que `index.php` está en esa lista: la sección 5 vuelve a
+  ella.
 - **Al solicitar `GET / HTTP/1.1`:**
 
-  1. Apache llega primero al directorio `/usr/local/apache2/htdocs/`.
-  2. `DirectoryIndex index.html` hace que Apache busque
-     `/usr/local/apache2/htdocs/index.html`.
+  1. Apache llega primero al directorio `/var/www/html/`.
+  2. Recorre la lista de `DirectoryIndex` y encuentra `/var/www/html/index.html`.
   3. Apache devuelve ese archivo como respuesta HTTP.
 
 - **Resultado visible:** el navegador sigue mostrando `http://localhost:8080/`; no necesita
@@ -228,30 +367,40 @@ http://localhost:8080/img/x.png  /usr/local/apache2/htdocs/img/x.png
 Una vez que Apache recibe el `GET / HTTP/1.1` visto en Wireshark, el recorrido interno es:
 
 ```text
-1. Apache acepta la conexión en localhost:8080     ← Listen 8080
+1. Apache acepta la conexión en el puerto 80       ← Listen 80            (ports.conf)
 2. Apache recibe GET / HTTP/1.1
-3. / significa “la raíz del contenido público”     ← DocumentRoot
-4. Apache busca el índice de esa carpeta           ← DirectoryIndex index.html
-5. Apache encuentra /usr/local/apache2/htdocs/index.html
-6. mod_mime aplica .html → text/html                ← TypesConfig
+3. / significa “la raíz del contenido público”     ← DocumentRoot         (sites-enabled/000-default.conf)
+4. Apache busca el índice de esa carpeta           ← DirectoryIndex       (mods-enabled/dir.conf)
+5. Apache encuentra /var/www/html/index.html
+6. mod_mime aplica .html → text/html                ← TypesConfig          (mods-enabled/mime.conf)
 7. Apache envía HTTP/1.1 200 OK y el HTML
-8. CustomLog registra GET / HTTP/1.1 200 343
+8. CustomLog registra la petición en access.log    ← CustomLog … combined (sites-enabled/000-default.conf)
 ```
 
 Por el montaje Docker anterior, el paso 5 corresponde, en la máquina local, a
 `labs/apache-intro/public/index.html`.
 
-La sección de directorio completa el permiso para servir ese contenido:
+El permiso para servir ese contenido está en `apache2.conf`, en la sección de directorio que
+cubre `/var/www/`:
+
+```bash
+docker exec apache-intro grep -A3 '<Directory /var/www/>' /etc/apache2/apache2.conf
+```
 
 ```apache
-<Directory "/usr/local/apache2/htdocs">
+<Directory /var/www/>
+    Options Indexes FollowSymLinks
     AllowOverride None
     Require all granted
 </Directory>
 ```
 
 - `Require all granted` permite responder peticiones para esta carpeta.
-- `AllowOverride None` indica que, por ahora, Apache ignorará configuración por directorio. Esta última línea será crucial al estudiar el CTF; hoy mantiene reglas simples y predecibles para el servidor estático.
+- `Options Indexes` hace que, si una carpeta no tiene archivo índice, Apache devuelva un listado
+  de su contenido. Es el valor por defecto de Ubuntu y reaparecerá en la sección 10.
+- `AllowOverride None` indica que, por ahora, Apache ignorará configuración por directorio. Esta
+  última línea será crucial al estudiar el CTF; hoy mantiene reglas simples y predecibles para el
+  servidor estático.
 
 ## 3. La evidencia que deja Apache
 
@@ -262,26 +411,38 @@ tail -n 1 labs/apache-intro/logs/access.log
 ```
 
 ```text
-172.17.0.1 - - [25/Sep/2026:10:08:00 +0000] GET / HTTP/1.1 200 343
+172.17.0.1 - - [08/Oct/2026:05:45:37 +0000] "GET / HTTP/1.1" 200 595 "-" "curl/7.81.0"
 ```
 
-La IP `172.17.0.1` es la red puente de Docker: Apache ve a Docker como origen de la petición. Lo
-que importa por ahora es el final de la línea:
+La IP `172.17.0.1` es la red puente de Docker: Apache ve a Docker como origen de la petición. El
+resto de la línea sigue el formato `combined`, que el sitio por defecto de Ubuntu declara con
+`CustomLog ${APACHE_LOG_DIR}/access.log combined` y `apache2.conf` define así:
+
+```bash
+docker exec apache-intro grep '" combined$' /etc/apache2/apache2.conf
+```
 
 ```text
-GET / HTTP/1.1   → qué se pidió
-200              → cómo respondió Apache
-343              → cuántos bytes envió
+LogFormat "%h %l %u %t \"%r\" %>s %O \"%{Referer}i\" \"%{User-Agent}i\"" combined
 ```
+
+| Token | Valor en la línea | Significado |
+|---|---|---|
+| `%h` | `172.17.0.1` | Quién pidió. |
+| `%t` | `[08/Oct/2026:05:45:37 +0000]` | Cuándo. |
+| `"%r"` | `"GET / HTTP/1.1"` | Qué se pidió. |
+| `%>s` | `200` | Cómo respondió Apache. |
+| `%O` | `595` | Cuántos bytes envió, **cabeceras incluidas**. Por eso no coincide con `Content-Length: 343`, que solo cuenta el cuerpo. |
+| `"%{User-Agent}i"` | `"curl/7.81.0"` | Qué programa hizo la petición. |
 
 El navegador muestra el resultado; `curl` muestra la respuesta HTTP; `access.log` muestra lo que
 Apache registró. Son tres puntos de observación del mismo evento.
 
 ## 4. Configuración central frente a configuración distribuida
 
-Hasta ahora, todas las reglas vistas estaban en `httpd.conf`. Ese archivo es la
-**configuración central**: pertenece al administrador y puede definir el comportamiento de todo
-el servidor o de directorios específicos.
+Hasta ahora, todas las reglas vistas estaban bajo `/etc/apache2/`: `apache2.conf`, `ports.conf`,
+`sites-enabled/` y `mods-enabled/`. Ese árbol es la **configuración central**: pertenece al
+administrador y puede definir el comportamiento de todo el servidor o de directorios específicos.
 
 Apache también puede usar **configuración distribuida**: un archivo situado dentro de un directorio
 publicado, normalmente llamado `.htaccess`, contiene reglas que pueden afectar ese directorio y sus
@@ -290,13 +451,14 @@ subdirectorios.
 ```text
 Administrador                         Directorio publicado
 ──────────────────────────────        ───────────────────────────
-conf/httpd.conf                       public/.htaccess
+/etc/apache2/                         /var/www/html/.htaccess
 configuración central                 configuración por directorio
 define qué se permite                 solo aplica si Apache la permite
 ```
 
-La configuración central conserva siempre el control. Esta línea decide si Apache debe leer
-configuración distribuida dentro de `public/`:
+La configuración central conserva siempre el control. Esta línea, vista en la sección 2 dentro
+del bloque `<Directory /var/www/>` de `apache2.conf`, decide si Apache debe leer configuración
+distribuida dentro de `/var/www/html/`:
 
 ```apache
 AllowOverride None
@@ -307,8 +469,9 @@ cambia el comportamiento del servidor.
 
 ### Paso 1: comprobar el perfil seguro
 
-El perfil inicial del laboratorio usa `conf/httpd.conf`. Contiene `AllowOverride None` y el
-archivo `public/.htaccess` ya existe.
+El perfil inicial del laboratorio monta `conf/000-default.conf`, una copia del sitio por defecto
+de Ubuntu sin cambios. `AllowOverride None` sigue vigente desde `apache2.conf`, y el archivo
+`public/.htaccess` ya existe.
 
 Puede consultarse su contenido:
 
@@ -335,19 +498,28 @@ La regla local no falló: simplemente fue ignorada por `AllowOverride None`.
 
 ### Paso 2: permitir una clase limitada de reglas locales
 
-El segundo perfil se llama `conf/httpd-distributed.conf`. La única diferencia relevante es esta:
+El segundo perfil se llama `conf/000-default-distributed.conf`. No toca `apache2.conf`: añade,
+dentro del sitio, una sección de directorio más específica que la global:
 
 ```diff
--    AllowOverride None
-+    AllowOverride Indexes
+     DocumentRoot /var/www/html
++
++    <Directory /var/www/html>
++        AllowOverride Indexes
++    </Directory>
 ```
 
 Puede verificarse con:
 
 ```bash
-diff -u labs/apache-intro/conf/httpd.conf \
-  labs/apache-intro/conf/httpd-distributed.conf
+diff -u labs/apache-intro/conf/000-default.conf \
+  labs/apache-intro/conf/000-default-distributed.conf
 ```
+
+Apache combina las secciones `<Directory>` de la ruta más corta a la más larga, y las de un sitio
+después de las globales. Para `/var/www/html` gana entonces `AllowOverride Indexes`, aunque
+`/var/www/` siga con `None`. Así es como un administrador habilita `.htaccess` para un solo sitio
+sin modificar `apache2.conf`.
 
 `Indexes` permite una clase limitada de directivas relacionadas con directorios, incluida
 `DirectoryIndex`. No habilita todas las directivas de Apache.
@@ -356,11 +528,11 @@ El contenedor que usa el perfil seguro se detiene con `Ctrl+C`. Después, Apache
 perfil distribuido:
 
 ```bash
-docker run --rm --name apache-intro -p 127.0.0.1:8080:8080 \
-  -v "$PWD/labs/apache-intro/conf/httpd-distributed.conf:/usr/local/apache2/conf/httpd.conf:ro" \
-  -v "$PWD/labs/apache-intro/public:/usr/local/apache2/htdocs:ro" \
-  -v "$PWD/labs/apache-intro/logs:/usr/local/apache2/logs" \
-  httpd:2.4
+docker run --rm --name apache-intro -p 127.0.0.1:8080:80 \
+  -v "$PWD/labs/apache-intro/conf/000-default-distributed.conf:/etc/apache2/sites-available/000-default.conf:ro" \
+  -v "$PWD/labs/apache-intro/public:/var/www/html:ro" \
+  -v "$PWD/labs/apache-intro/logs:/var/log/apache2" \
+  apache-intro
 ```
 
 Desde otra terminal, se repite exactamente la misma petición:
@@ -382,7 +554,7 @@ central para que Apache leyera la regla distribuida.
 
 | Evidencia | Qué demuestra |
 |---|---|
-| `diff -u` | La configuración central cambió de ignorar a permitir la clase `Indexes`. |
+| `diff -u` | El sitio añadió `AllowOverride Indexes` para `/var/www/html`: la configuración central pasó de ignorar a permitir esa clase. |
 | Misma URL, encabezado distinto | Apache aplicó la regla `DirectoryIndex portada.html` desde `.htaccess`. |
 | `access.log` | Apache atendió la petición, pero el log normal no detalla qué regla de configuración eligió. |
 
@@ -393,8 +565,8 @@ la respuesta cambió.
 ### Restaurar el perfil seguro
 
 El contenedor distribuido se detiene con `Ctrl+C` y se vuelve a iniciar con el comando inicial, que
-monta `conf/httpd.conf`. Así se restaura `AllowOverride None` y Apache vuelve a ignorar
-`.htaccess`.
+monta `conf/000-default.conf`. Así vuelve a regir el `AllowOverride None` de `apache2.conf` y
+Apache ignora `.htaccess` de nuevo.
 
 :::note[Relación con el CTF]
 
@@ -454,6 +626,8 @@ docker run --rm --name apache-php-intro -p 127.0.0.1:8001:80 \
 ```
 
 - La imagen `php:8.3-apache` proporciona Apache y la biblioteca de PHP compatible con esa imagen.
+  Está basada en Debian, así que su `/etc/apache2/` tiene la misma estructura que el Ubuntu del
+  laboratorio anterior.
 - `labs/apache-php/conf/php.load` se monta sobre `/etc/apache2/mods-enabled/php.load` y carga
   `php_module`.
 - `labs/apache-php/conf/docker-php.conf` se monta sobre
