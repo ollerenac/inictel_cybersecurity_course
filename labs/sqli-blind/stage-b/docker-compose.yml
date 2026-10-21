@@ -1,0 +1,31 @@
+name: sqli-blind-b
+
+services:
+  db:
+    image: mariadb:11.4
+    environment:
+      MARIADB_ROOT_PASSWORD: rootpass
+      MARIADB_DATABASE: board
+      MARIADB_USER: web
+      MARIADB_PASSWORD: webpass
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+
+  web:
+    build: ../app
+    environment:
+      DB_HOST: db
+      DB_USER: web
+      DB_PASSWORD: webpass
+      DB_NAME: board
+      FILTER_ENABLED: "1"       # etapa B: filtro de lista negra activo
+    ports:
+      - "127.0.0.1:8011:5000"   # solo accesible desde la propia maquina
+    depends_on:
+      db:
+        condition: service_healthy
