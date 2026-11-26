@@ -26,7 +26,7 @@ tags: [avanzado, web-hacking, command-injection, rce, analisis-de-codigo]
 |-----|----|--------|--------------|
 | Aplicación web (`p1`) | `192.168.200.100` | 3000 | — |
 | Servidor de archivos (`fileserver`) | `192.168.200.200` | 80 | — |
-| Máquina de trabajo (Debian 12) | `192.168.200.51` | — | asignadas por INICTEL |
+| Máquina de trabajo (Debian 12) | `192.168.200.51` | — | asignadas para el curso |
 
 ---
 

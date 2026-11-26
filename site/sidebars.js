@@ -23,6 +23,8 @@ const sidebars = {
       label: '🔐 Criptografía',
       items: [
         'crypto/baby-rsa',
+        'crypto/rot13',
+        'crypto/avoirdupois',
       ],
     },
     {
@@ -31,6 +33,7 @@ const sidebars = {
       items: [
         'web-hacking/my-webview',
         'web-hacking/denylist',
+        'web-hacking/sqlinjection-lv5',
       ],
     },
     {
@@ -38,6 +41,8 @@ const sidebars = {
       label: '🔍 Forensics',
       items: [
         'forensics/forensics-intro',
+        'forensics/recover-file',
+        'forensics/company-leak',
       ],
     },
     {
@@ -45,6 +50,8 @@ const sidebars = {
       label: '💻 System Hacking',
       items: [
         'system-hacking/system-hacking-intro',
+        'system-hacking/return-to-shellcode',
+        'system-hacking/simple-quiz',
       ],
     },
     {

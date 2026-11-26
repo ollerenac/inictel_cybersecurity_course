@@ -4,9 +4,9 @@ sidebar_position: 1
 title: ¿Cómo usar este curso?
 ---
 
-# Curso de Ciberseguridad — INICTEL
+# Curso Resolución de CTFs
 
-Este curso está construido a partir de ejercicios reales del servidor wargame de INICTEL. Cada ejercicio incluye la explicación del concepto, las herramientas necesarias y la solución paso a paso.
+Este curso está construido a partir de ejercicios reales de un servidor wargame de CTFs. Cada ejercicio incluye la explicación del concepto, las herramientas necesarias y la solución paso a paso.
 
 ## Los tres niveles
 

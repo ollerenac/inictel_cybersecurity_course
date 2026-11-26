@@ -3,7 +3,7 @@ import {themes as prismThemes} from 'prism-react-renderer';
 
 /** @type {import('@docusaurus/types').Config} */
 const config = {
-  title: 'Curso de Ciberseguridad — INICTEL',
+  title: 'Curso Resolución de CTFs',
   tagline: 'Aprende ciberseguridad resolviendo ejercicios reales',
   favicon: 'img/favicon.ico',
 
@@ -59,7 +59,7 @@ const config = {
         respectPrefersColorScheme: true,
       },
       navbar: {
-        title: 'Ciberseguridad INICTEL',
+        title: 'Resolución de CTFs',
         items: [
           {
             type: 'docSidebar',
@@ -76,7 +76,7 @@ const config = {
       },
       footer: {
         style: 'dark',
-        copyright: `INICTEL — Curso de Ciberseguridad © ${new Date().getFullYear()}`,
+        copyright: `Curso Resolución de CTFs © ${new Date().getFullYear()}`,
       },
       prism: {
         theme: prismThemes.github,
